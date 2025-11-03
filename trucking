@@ -1,0 +1,147 @@
+import os, math, time, random, requests
+from decimal import Decimal
+from supabase import create_client, Client
+
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+
+def to_float(x):
+    if isinstance(x, Decimal): return float(x)
+    if isinstance(x, (int, float)): return float(x)
+    if isinstance(x, str): return float(x.strip())
+    return None
+
+def valid_coord(lon, lat):
+    try:
+        lon = float(lon); lat = float(lat)
+        if math.isnan(lon) or math.isnan(lat): return False
+        return -180 <= lon <= 180 and -90 <= lat <= 90
+    except Exception:
+        return False
+
+# --- Load vendors once
+res = supabase.table("truck_vendor").select("vendor_id, lon, lat").execute()
+vendors = res.data or []
+vids, coords = [], []
+for v in vendors:
+    vid = str(v["vendor_id"])
+    lon, lat = to_float(v.get("lon")), to_float(v.get("lat"))
+    if valid_coord(lon, lat):
+        vids.append(vid)
+        coords.append((lon, lat))
+n = len(vids)
+print(f"Vendors with coords: {n}")
+
+if n == 0:
+    raise RuntimeError("No valid coordinates found in truck_vendor.")
+
+# --- 0) PRE-SEED all ordered pairs with NULLs so the table isn't empty
+PRESEED_BATCH = 5000
+seed_buf = []
+for i, origin in enumerate(vids):
+    for j, dest in enumerate(vids):
+        seed_buf.append({"origin": origin, "dest": dest, "distance": None, "duration": None})
+        if len(seed_buf) >= PRESEED_BATCH:
+            supabase.table("truck_distance_vendor").upsert(seed_buf, on_conflict="origin,dest").execute()
+            print(f"Preseed upserted: {len(seed_buf)}")
+            seed_buf = []
+if seed_buf:
+    supabase.table("truck_distance_vendor").upsert(seed_buf, on_conflict="origin,dest").execute()
+    print(f"Preseed final upserted: {len(seed_buf)}")
+
+# --- 1) Tiny probe to catch OSRM issues early
+def osrm_table_block(src_coords, dst_coords, profile="car", annotations="duration,distance",
+                     max_retries=3, base_sleep=0.5):
+    if not src_coords or not dst_coords:
+        raise RuntimeError("Empty src/dst block")
+
+    # validate
+    for (lon, lat) in src_coords + dst_coords:
+        if not valid_coord(lon, lat):
+            raise RuntimeError(f"Invalid coord: {(lon, lat)}")
+
+    coords_all = src_coords + dst_coords
+    coords_param = ";".join([f"{lon},{lat}" for lon, lat in coords_all])
+    src_idx = ";".join(str(i) for i in range(len(src_coords)))
+    dst_idx = ";".join(str(len(src_coords) + j) for j in range(len(dst_coords)))
+
+    url = f"https://router.project-osrm.org/table/v1/{profile}/{coords_param}"
+    params = {"annotations": annotations, "sources": src_idx, "destinations": dst_idx}
+
+    attempt = 0
+    while True:
+        try:
+            r = requests.get(url, params=params, timeout=40)
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code}; body={r.text[:500]}")
+            data = r.json()
+            if data.get("code") != "Ok":
+                raise RuntimeError(f"OSRM error: {data}")
+            return data.get("distances"), data.get("durations")
+        except Exception as e:
+            attempt += 1
+            if attempt > max_retries:
+                raise
+            time.sleep(base_sleep * (2 ** (attempt - 1)) + random.uniform(0, 0.25))
+
+# probe 1x1 (first vs second)
+probe_src = coords[:1]
+probe_dst = coords[1:2] if n > 1 else coords[:1]
+try:
+    _dist, _dur = osrm_table_block(probe_src, probe_dst)
+    print("OSRM probe OK.")
+except Exception as e:
+    print("OSRM probe FAILED ->", e)
+    print("No distance updates will be attempted; preseeded pairs remain with NULLs.")
+    raise  # stop here so you can see the real error text
+
+# --- 2) Update in small blocks (keep requests small for the demo server)
+BLOCK = 10                  # keep small while stabilizing
+MAX_POINTS = 100            # total coords (src + dst) per request
+DB_BATCH = 2000
+upd_buf = []
+
+def chunk_range(total, size):
+    i = 0
+    while i < total:
+        j = min(i + size, total)
+        yield i, j
+        i = j
+
+updated_pairs = 0
+for si, sj in chunk_range(n, BLOCK):
+    src_vids = vids[si:sj]; src_coords = coords[si:sj]
+    for di, dj in chunk_range(n, BLOCK):
+        if (sj - si) + (dj - di) > MAX_POINTS:  # safety
+            # split destination block further if needed
+            mid = di + max(1, (MAX_POINTS - (sj - si)))
+            dj = min(dj, mid)
+        dst_vids = vids[di:dj]; dst_coords = coords[di:dj]
+        try:
+            distances, durations = osrm_table_block(src_coords, dst_coords)  # profile='car'
+        except Exception as e:
+            print(f"OSRM block FAILED src[{si}:{sj}) x dst[{di}:{dj}) -> {e}")
+            continue  # leave preseeded NULLs for this block; move on
+
+        # stage updates
+        for i_src, origin in enumerate(src_vids):
+            for j_dst, dest in enumerate(dst_vids):
+                row = {
+                    "origin": origin,
+                    "dest": dest,
+                    "distance": distances[i_src][j_dst] if distances else None,
+                    "duration": durations[i_src][j_dst] if durations else None,
+                }
+                upd_buf.append(row)
+                if len(upd_buf) >= DB_BATCH:
+                    supabase.table("truck_distance_vendor").upsert(upd_buf, on_conflict="origin,dest").execute()
+                    updated_pairs += len(upd_buf); upd_buf = []
+                    print(f"Updated pairs so far: {updated_pairs}")
+
+        time.sleep(0.12)  # be polite to demo OSRM
+
+if upd_buf:
+    supabase.table("truck_distance_vendor").upsert(upd_buf, on_conflict="origin,dest").execute()
+    updated_pairs += len(upd_buf); upd_buf = []
+    print(f"Updated pairs total: {updated_pairs}")
+
+print("Done. Table now contains all pairs; distances/durations filled where OSRM succeeded.")
